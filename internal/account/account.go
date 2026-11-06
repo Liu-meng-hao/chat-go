@@ -1,4 +1,5 @@
-package main
+// Package account 负责账号的注册、登录与凭证格式校验。
+package account
 
 import (
 	"database/sql"
@@ -32,16 +33,28 @@ const (
  * @details 上层只需用 errors.Is 判定类型即可，无需感知驱动错误码等底层细节。
  */
 var (
-	errUsernameTaken  = errors.New("username already taken")
-	errBadCredentials = errors.New("invalid username or password")
+	ErrUsernameTaken  = errors.New("username already taken")
+	ErrBadCredentials = errors.New("invalid username or password")
 )
+
+/**
+ * @description 账号服务，持有数据库句柄。
+ * @details 初版直接依赖具体连接池；当出现第二种存储实现或单测替身需求时，再将依赖反转为接口。
+ */
+type Service struct {
+	db *sql.DB
+}
+
+func NewService(db *sql.DB) *Service {
+	return &Service{db: db}
+}
 
 /**
  * @description 校验用户名格式。
  * @param {string} username - 用户输入的用户名
  * @return {bool} 是否合法
  */
-func validUsername(username string) bool {
+func ValidUsername(username string) bool {
 	return usernamePattern.MatchString(username)
 }
 
@@ -51,7 +64,7 @@ func validUsername(username string) bool {
  * @return {bool} 是否合法
  * @details 上限按字节计算，因为 bcrypt 截断的是字节而非字符。
  */
-func validPassword(password string) bool {
+func ValidPassword(password string) bool {
 	return len(password) >= minPasswordBytes && len(password) <= maxPasswordBytes
 }
 
@@ -59,23 +72,23 @@ func validPassword(password string) bool {
  * @description 注册新账号，将 bcrypt 哈希写入 users 表。
  * @param {string} username - 用户输入的用户名
  * @param {string} password - 明文密码，函数内部立即哈希，绝不落库明文
- * @return {error} 成功为 nil；用户名重复返回 errUsernameTaken
+ * @return {error} 成功为 nil；用户名重复返回 ErrUsernameTaken
  * @details
  * 原因：并发注册同一用户名时必须由数据库给出原子裁决，应用层的“先查再插”存在竞态窗口。
  * 实现：直接 INSERT，由 uk_username 唯一索引兜底；捕获 1062 错误码后翻译为业务错误。
  */
-func registerUser(username, password string) error {
+func (s *Service) Register(username, password string) error {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
 		return err
 	}
 
 	// 单行注释：占位符传参，杜绝字符串拼接导致的 SQL 注入。
-	_, err = db.Exec("INSERT INTO users (username, password_hash) VALUES (?, ?)", username, string(hash))
+	_, err = s.db.Exec("INSERT INTO users (username, password_hash) VALUES (?, ?)", username, string(hash))
 	if err != nil {
 		var mysqlErr *driver.MySQLError
 		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
-			return errUsernameTaken
+			return ErrUsernameTaken
 		}
 		return err
 	}
@@ -86,16 +99,16 @@ func registerUser(username, password string) error {
  * @description 校验账号密码是否匹配。
  * @param {string} username - 用户输入的用户名
  * @param {string} password - 用户输入的明文密码
- * @return {error} 成功为 nil；账号不存在或密码错误统一返回 errBadCredentials
+ * @return {error} 成功为 nil；账号不存在或密码错误统一返回 ErrBadCredentials
  * @details
  * 原因：若把“用户名不存在”和“密码错误”区分开反馈，攻击者可据此枚举出有效用户名。
- * 实现：两种情况统一归为 errBadCredentials，由上层输出同一句模糊提示。
+ * 实现：两种情况统一归为 ErrBadCredentials，由上层输出同一句模糊提示。
  */
-func loginUser(username, password string) error {
+func (s *Service) Login(username, password string) error {
 	var hash string
-	err := db.QueryRow("SELECT password_hash FROM users WHERE username = ?", username).Scan(&hash)
+	err := s.db.QueryRow("SELECT password_hash FROM users WHERE username = ?", username).Scan(&hash)
 	if errors.Is(err, sql.ErrNoRows) {
-		return errBadCredentials
+		return ErrBadCredentials
 	}
 	if err != nil {
 		return err
@@ -103,7 +116,7 @@ func loginUser(username, password string) error {
 
 	// 单行注释：bcrypt 自带盐值比对，哈希串中已内含代价因子与随机盐，无需额外存储。
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
-		return errBadCredentials
+		return ErrBadCredentials
 	}
 	return nil
 }

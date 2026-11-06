@@ -19,9 +19,7 @@ services:
     volumes:
       # 单行注释：命名卷承载数据文件，缺少此项则容器重建即丢库，持久化形同虚设。
       - chat_mysql_data:/var/lib/mysql
-      # 单行注释：初始化脚本仅在数据卷为空时执行一次，服务端另有 CREATE TABLE IF NOT EXISTS 兜底。
-      # 单行注释：追加 z 标签以适配 SELinux，CentOS/Rocky 下缺少它容器会读不到该文件而静默失效；未启用 SELinux 的系统会自动忽略。
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro,z
+      # 单行注释：建表迁移已由服务端内嵌（go:embed）在启动时执行，不再需要 entrypoint 初始化脚本。
     healthcheck:
       # 单行注释：$$ 转义后交由容器内 shell 展开，避免在此重复书写明文口令。
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD"]
