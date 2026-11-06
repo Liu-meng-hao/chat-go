@@ -1,4 +1,4 @@
-module go-chat
+module walk-go
 
 go 1.26.4
 
