@@ -1,14 +1,14 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"os"
-	"strings"
 	"sync"
+
+	"walk-go/internal/lineproto"
 )
 
 /**
@@ -142,17 +142,6 @@ func broadcaster() {
 				}
 			}
 
-			// 	if msg.owner == nil {
-			// 		// 系统消息：固定居中缩进，弱化视觉冲突
-			// 		cli <- fmt.Sprintf("           [系统] %s", msg.content)
-			// 	} else if cli == msg.owner {
-			// 		// 本人消息：左侧填充 50 个空格强制内容右移，模拟右侧对话气泡
-			// 		cli <- fmt.Sprintf("%50s", msg.content+" :[我]")
-			// 	} else {
-			// 		// 他人消息：默认向左对齐
-			// 		cli <- fmt.Sprintf("%s: %s", msg.name, msg.content)
-			// 	}
-			// }
 		case cli := <-entering:
 			clients[cli] = true
 		case cli := <-leaving:
@@ -181,8 +170,8 @@ func handleConn(conn net.Conn) {
 		close(writeDone)
 	}()
 	// 【修复3：防超长报文崩溃】
-	// 单行注释：用定长配额（1024 字节）的 Reader 接管整条连接，从源头上遏制因恶意构造大字节流导致的内存溢出 (OOM)。
-	reader := bufio.NewReaderSize(conn, 1024)
+	// 单行注释：用定长配额（1024 字节）的行协议读取器接管整条连接，从源头上遏制因恶意构造大字节流导致的内存溢出 (OOM)。
+	reader := lineproto.NewReader(conn, 1024)
 
 	/**
 	 * @description 账号认证准入阶段。
@@ -220,50 +209,22 @@ func handleConn(conn net.Conn) {
 	entering <- ch
 	ch <- "           [系统] 加入成功，请发言"
 
-	// 单行注释：进入核心的聊天读取循环，原有的 for input.Scan() 被彻底重构替换。
+	// 单行注释：进入核心的聊天读取循环，截断与排空防御已由 lineproto 收敛。
 	for {
-		line, isPrefix, err := reader.ReadLine()
+		content, truncated, err := reader.ReadLine()
 		if err != nil {
 			break // 单行注释：捕获到真实的断开事件或网络异常，退出循环进入下线清理阶段。
 		}
 
-		content := string(line)
-
-		if isPrefix {
+		if truncated {
 			// 单行注释：触发截断防御，强行向尾部追加系统警示，以此保障聊天室其余用户的视图知情权。
 			content += " [系统拦截: 发送内容超长，已执行静默截断]"
-
-			// 单行注释：启动碎纸机模式，循环消耗底层的剩余非法字节，切断广播风暴隐患。
-			for isPrefix {
-				_, isPrefix, err = reader.ReadLine()
-				if err != nil {
-					break
-				}
-			}
 		}
 
-		content = strings.TrimSpace(content)
 		if len(content) > 0 {
 			messages <- message{owner: ch, name: who, content: content}
 		}
 	}
-
-	// input := bufio.NewScanner(conn)
-	// var who string
-	// if input.Scan() {
-	// 	who = strings.TrimSpace(input.Text())
-	// }
-
-	// // 单行注释：赋予 owner 为 nil 将该消息标记为系统级广播
-	// messages <- message{owner: nil, content: who + " 加入了聊天室"}
-	// entering <- ch
-
-	// ch <- "           [系统] 加入成功，请发言"
-
-	// for input.Scan() {
-	// 	// 单行注释：将自身 channel 指针封入消息投递，供下游 broadcaster 校验身份
-	// 	messages <- message{owner: ch, name: who, content: input.Text()}
-	// }
 
 	leaving <- ch
 	messages <- message{owner: nil, content: who + " 离开了聊天室"}
@@ -277,23 +238,20 @@ func handleConn(conn net.Conn) {
 }
 
 /**
- * @description 从定长 Reader 中读取一行并清洗首尾空白。
- * @param {*bufio.Reader} reader - 绑定单条连接的读取器
+ * @description 从行协议读取器中读取一行。
+ * @param {*lineproto.Reader} reader - 绑定单条连接的读取器
  * @return {string} 清洗后的文本内容
  * @return {bool} false 表示连接已断开（EOF 或网络异常）
  * @details
- * 原因：认证阶段需要连续读取菜单、用户名、密码三行输入，重复书写截断与排空逻辑会放大出错面。
- * 实现：沿用原有的 isPrefix 防御——超长输入只保留首段并排空残余字节，避免脏数据在下一轮被误当作合法输入。
+ * 原因：认证阶段需要连续读取菜单、用户名、密码三行输入，重复判错会放大出错面。
+ * 实现：截断与排空防御已下沉至 lineproto，此处仅做错误到布尔值的折叠。
  */
-func readInputLine(reader *bufio.Reader) (string, bool) {
-	line, isPrefix, err := reader.ReadLine()
+func readInputLine(reader *lineproto.Reader) (string, bool) {
+	line, _, err := reader.ReadLine()
 	if err != nil {
 		return "", false
 	}
-	for isPrefix {
-		_, isPrefix, _ = reader.ReadLine()
-	}
-	return strings.TrimSpace(string(line)), true
+	return line, true
 }
 
 /**
@@ -306,7 +264,7 @@ func readInputLine(reader *bufio.Reader) (string, bool) {
  * 原因：认证失败应允许原地重试而非强制重连，因此需要一个阻塞式的交互循环。
  * 实现：菜单分流为登录与注册两条支路，成功时统一以用户名收敛返回；失败则输出提示并回到菜单。
  */
-func authenticate(out chan<- string, reader *bufio.Reader) (string, bool) {
+func authenticate(out chan<- string, reader *lineproto.Reader) (string, bool) {
 	for {
 		out <- "请选择操作: [1] 登录  [2] 注册"
 		choice, ok := readInputLine(reader)
@@ -365,7 +323,7 @@ func authenticate(out chan<- string, reader *bufio.Reader) (string, bool) {
  * 原因：格式校验必须先于数据库访问完成，否则会为非法输入白白建立连接、消耗 bcrypt 算力。
  * 实现：任一字段不合法即回到用户名重新采集，保证用户无需重连即可修正输入。
  */
-func readCredentials(out chan<- string, reader *bufio.Reader) (string, string, bool) {
+func readCredentials(out chan<- string, reader *lineproto.Reader) (string, string, bool) {
 	for {
 		out <- "请输入用户名 (3-32 位字母、数字或下划线):"
 		username, ok := readInputLine(reader)

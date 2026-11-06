@@ -1,16 +1,17 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
+
+	"walk-go/internal/lineproto"
+	_ "walk-go/internal/term"
 )
 
 func main() {
@@ -94,31 +95,21 @@ func readFromServer(conn net.Conn) {
  * 实现：将输入引擎替换为 bufio.Reader。利用 ReadLine() 的 isPrefix 特性捕捉越界报文，在本地内存截取安全长度，并通过局部死循环排空残余字节，将安全风险在发网前化解。
  */
 func writeToServer(conn net.Conn) {
-	// 单行注释：实例化基础 Reader，接管 os.Stdin 的标准输入流，默认提供 4KB 的安全缓冲大小，防止一次性读入超大报文。
-	reader := bufio.NewReader(os.Stdin)
+	// 单行注释：实例化行协议读取器，接管 os.Stdin 的标准输入流，提供 4KB 的安全缓冲大小，防止一次性读入超大报文。
+	reader := lineproto.NewReader(os.Stdin, 4096)
 
 	for {
-		// 单行注释：尝试读取终端当前行的输入。若超长，则 line 仅包含前部分字节，isPrefix 被置为 true。
-		line, isPrefix, err := reader.ReadLine()
+		// 单行注释：读取终端当前行输入；超长输入已在内部截断并排空残余字节，truncated 标志用于本地警示。
+		text, truncated, err := reader.ReadLine()
 		if err != nil {
 			// 单行注释：捕获终端被强行关闭（如 Ctrl+D）或其他底层读取异常，安全跳出输入循环。
 			break
 		}
 
-		text := string(line)
-
-		if isPrefix {
+		if truncated {
 			// 单行注释：通过终端输出回显警告用户，避免其对发出内容的完整性产生误解。
 			fmt.Println("本地提示: 粘贴的内容过长，已在本地自动截断。")
-
-			// 单行注释：启动脏数据排空机制，利用 isPrefix 标志位持续消耗本地键盘缓冲区中的剩余无用字节。
-			for isPrefix {
-				_, isPrefix, _ = reader.ReadLine()
-			}
 		}
-
-		// 单行注释：清除首尾的无效空白符，为后续的发送与指令校验提供干净的字符串。
-		text = strings.TrimSpace(text)
 
 		// 单行注释：拦截退出指令，利用主动关闭连接（四次挥手）通知服务端，完成平滑下线。
 		if text == "/quit" {

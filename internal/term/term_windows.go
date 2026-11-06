@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package term
 
 import (
 	"os"
@@ -24,7 +24,7 @@ func init() {
 	getConsoleMode := kernel32.NewProc("GetConsoleMode")
 
 	var mode uint32
-	
+
 	// 单行注释：调用 Windows 系统底层 API，获取控制台当前的模式状态并存入 mode 变量。
 	getConsoleMode.Call(uintptr(handle), uintptr(unsafe.Pointer(&mode)))
 

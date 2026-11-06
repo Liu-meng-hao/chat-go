@@ -1,6 +1,6 @@
 //go:build !windows
 
-package main
+package term
 
 /**
  * @description 非 Windows 系统的占位初始化函数。
