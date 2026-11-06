@@ -1,0 +1,64 @@
+# /**
+#  * @description TCP聊天室的生产编排拓扑，部署目标为 Linux 宿主机。
+#  * @reason 只编排两类必须常驻的进程：mysql（有状态）与 server（常驻服务）；客户端是用户侧程序，不进入默认编排。
+#  * @implementation 默认 `docker compose up -d` 只拉起 mysql + server；客户端容器置于 client profile 之下，
+#  *                 需要时用 `docker compose --profile client run --rm client` 临时拉起。
+#  * @note 口令统一由 .env 的 DB_ROOT_PASSWORD / DB_PASSWORD 下发，改一处即三处同步生效。
+#  * @note mysql 的 3306 刻意不发布到宿主机：避免与宿主机已有的 MySQL 抢端口，查库请走 docker compose exec。
+#  */
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: "${DB_ROOT_PASSWORD:-CHANGE_ME_ROOT}"
+      MYSQL_DATABASE: chatroom
+      MYSQL_USER: chat
+      MYSQL_PASSWORD: "${DB_PASSWORD:-CHANGE_ME_PASSWORD}"
+    volumes:
+      # 单行注释：命名卷承载数据文件，缺少此项则容器重建即丢库，持久化形同虚设。
+      - chat_mysql_data:/var/lib/mysql
+      # 单行注释：初始化脚本仅在数据卷为空时执行一次，服务端另有 CREATE TABLE IF NOT EXISTS 兜底。
+      # 单行注释：追加 z 标签以适配 SELinux，CentOS/Rocky 下缺少它容器会读不到该文件而静默失效；未启用 SELinux 的系统会自动忽略。
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro,z
+    healthcheck:
+      # 单行注释：$$ 转义后交由容器内 shell 展开，避免在此重复书写明文口令。
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      # 单行注释：MySQL 8 首次启动需跑初始化，留出足够的预热窗口。
+      start_period: 30s
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    restart: on-failure
+    # 单行注释：必须等待健康检查通过，仅 service_started 会让服务端在 MySQL 尚未接受连接时就 Ping 失败退出。
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      CHAT_DB_DSN: "chat:${DB_PASSWORD:-CHANGE_ME_PASSWORD}@tcp(mysql:3306)/chatroom?charset=utf8mb4&parseTime=true&loc=Local"
+    # 单行注释：发布 8000 端口，供容器网络之外的客户端（Linux 宿主机自身或局域网内的 Windows 机器）直连。
+    ports:
+      - "8000:8000"
+
+  client:
+    # 单行注释：置于 profile 之下，默认 up 不会启动它，避免在无头服务器上凭空多出一个空转的交互容器。
+    profiles: ["client"]
+    build:
+      context: .
+      dockerfile: Dockerfile.client
+    depends_on:
+      - server
+    # 单行注释：容器内 localhost 指向客户端自身，必须改用 compose 的 service 名寻址。
+    environment:
+      CHAT_SERVER: server:8000
+    stdin_open: true
+    tty: true
+
+volumes:
+  chat_mysql_data:

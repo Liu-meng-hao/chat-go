@@ -1,0 +1,20 @@
+﻿# /**
+#  * @description 服务端镜像多阶段构建脚手架
+#  * @reason 剥离完整的Go编译工具链以最大程度缩减生产镜像体积，避免源码泄漏。
+#  * @implementation 采用双阶段构建，前置阶段依赖golang镜像完成编译，后置提取静态二进制文件至alpine基础镜像。
+#  */
+FROM golang:1.26.4-alpine AS builder
+
+ENV GO111MODULE=on \
+    GOPROXY=https://goproxy.cn,direct
+
+WORKDIR /build
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o app-server ./server
+
+FROM alpine:latest
+WORKDIR /app
+COPY --from=builder /build/app-server /app/
+
+CMD ["./app-server"]

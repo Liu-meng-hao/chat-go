@@ -1,0 +1,9 @@
+# 构建产物
+bin/
+*.exe
+
+# 环境变量与密钥（含 deploy/.env）
+.env
+.env.*
+**/.env
+**/.env.*
