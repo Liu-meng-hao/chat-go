@@ -1,8 +1,9 @@
 # /**
 #  * @description TCP聊天室的生产编排拓扑，部署目标为 Linux 宿主机。
 #  * @reason 只编排两类必须常驻的进程：mysql（有状态）与 server（常驻服务）；客户端是用户侧程序，不进入默认编排。
-#  * @implementation 默认 `docker compose up -d` 只拉起 mysql + server；客户端容器置于 client profile 之下，
-#  *                 需要时用 `docker compose --profile client run --rm client` 临时拉起。
+#  * @implementation 本文件位于 deploy/，启动命令为 `docker compose -f deploy/compose.yaml up -d`；
+#  *                 .env 与本文件同目录故自动加载；构建上下文指回仓库根（../..）。
+#  *                 客户端容器置于 client profile 之下，需要时用 `--profile client run --rm client` 临时拉起。
 #  * @note 口令统一由 .env 的 DB_ROOT_PASSWORD / DB_PASSWORD 下发，改一处即三处同步生效。
 #  * @note mysql 的 3306 刻意不发布到宿主机：避免与宿主机已有的 MySQL 抢端口，查库请走 docker compose exec。
 #  */
@@ -31,8 +32,9 @@ services:
 
   server:
     build:
-      context: .
-      dockerfile: Dockerfile.server
+      # 单行注释：构建上下文为仓库根，dockerfile 路径相对上下文解析。
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.server
     restart: on-failure
     # 单行注释：必须等待健康检查通过，仅 service_started 会让服务端在 MySQL 尚未接受连接时就 Ping 失败退出。
     depends_on:
@@ -48,8 +50,8 @@ services:
     # 单行注释：置于 profile 之下，默认 up 不会启动它，避免在无头服务器上凭空多出一个空转的交互容器。
     profiles: ["client"]
     build:
-      context: .
-      dockerfile: Dockerfile.client
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.client
     depends_on:
       - server
     # 单行注释：容器内 localhost 指向客户端自身，必须改用 compose 的 service 名寻址。
