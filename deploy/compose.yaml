@@ -32,8 +32,8 @@ services:
 
   server:
     build:
-      # 单行注释：构建上下文为仓库根，dockerfile 路径相对上下文解析。
-      context: ../..
+      # 单行注释：构建上下文为仓库根（compose.yaml 位于 deploy/，故上一级即仓库根），dockerfile 路径相对上下文解析。
+      context: ..
       dockerfile: deploy/docker/Dockerfile.server
     restart: on-failure
     # 单行注释：必须等待健康检查通过，仅 service_started 会让服务端在 MySQL 尚未接受连接时就 Ping 失败退出。
@@ -50,7 +50,7 @@ services:
     # 单行注释：置于 profile 之下，默认 up 不会启动它，避免在无头服务器上凭空多出一个空转的交互容器。
     profiles: ["client"]
     build:
-      context: ../..
+      context: ..
       dockerfile: deploy/docker/Dockerfile.client
     depends_on:
       - server
