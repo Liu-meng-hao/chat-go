@@ -1,33 +1,49 @@
-// Package tcp 提供聊天室的 TCP 接入层：监听、并发准入与单连接会话生命周期。
+// Package tcp 提供聊天室的 TCP 接入层：监听、并发准入、命令分发与单连接会话生命周期。
 package tcp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"net"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"walk-go/internal/account"
+	"walk-go/internal/activity"
 	"walk-go/internal/chat"
+	"walk-go/internal/idgen"
 	"walk-go/internal/lineproto"
+	"walk-go/internal/mqueue"
+	"walk-go/internal/store/mysql"
+	"walk-go/internal/user"
 )
-
-// 定义聊天室最大承载人数上限
-const MaxClients = 100
 
 /**
  * @description TCP 服务端，聚合接入层所需的全部协作者。
- * @property {string} Addr - 监听地址（容器环境下必须为 0.0.0.0:port）
- * @property {*chat.Hub} Hub - 聊天室枢纽，承载成员管理与广播
- * @property {*account.Service} Account - 账号服务，承载注册与登录
- * @property {chan struct{}} sem - 并发连接令牌桶，限制同时活跃的会话协程数量，防止恶意持续连接导致 OOM
  */
 type Server struct {
-	Addr    string
-	Hub     *chat.Hub
-	Account *account.Service
+	Addr        string
+	Hub         *chat.Hub
+	Account     *account.Service
+	Users       *user.Service
+	Rank        *activity.Ranker
+	Presence    *user.Presence
+	Queue       *mqueue.Producer
+	DB          *mysql.Store
+	Max         int
+	SessionIdle time.Duration
 
-	sem chan struct{}
+	sem      chan struct{}
+	listener net.Listener
+	wg       sync.WaitGroup
+	mu       sync.Mutex
+	conns    map[net.Conn]struct{}
+	closing  atomic.Bool
+	baseCtx  context.Context
+	baseStop context.CancelFunc
 }
 
 /**
@@ -37,28 +53,44 @@ type Server struct {
  * select + default 实现试探性占位，桶满则直接写入拒绝文本并断开。
  */
 func (s *Server) ListenAndServe() error {
-	s.sem = make(chan struct{}, MaxClients)
+	if s.Max <= 0 {
+		s.Max = 100
+	}
+	if s.SessionIdle <= 0 {
+		s.SessionIdle = 90 * time.Second
+	}
+	s.sem = make(chan struct{}, s.Max)
+	s.baseCtx, s.baseStop = context.WithCancel(context.Background())
+	s.conns = make(map[net.Conn]struct{})
 
 	listener, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		return err
 	}
+	s.listener = listener
 	defer listener.Close()
 
+	if s.closing.Load() {
+		return nil
+	}
 	fmt.Println("聊天室服务端已启动，监听地址:", s.Addr)
 
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if s.closing.Load() || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			log.Print(err)
 			continue
 		}
 		select {
 		case s.sem <- struct{}{}:
-			// 单行注释：成功获取到并发令牌，分配独立协程进行接待
+			s.track(conn)
+			s.wg.Add(1)
 			go s.handleConn(conn)
 		default:
-			// 单行注释：并发令牌桶已满，快速向对方输出提示后释放该网络连接，保护服务端资源
+			_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 			fmt.Fprintln(conn, "系统提示: 当前聊天室人数已满，请稍后再试。")
 			conn.Close()
 		}
@@ -66,113 +98,293 @@ func (s *Server) ListenAndServe() error {
 }
 
 /**
+ * @description 停机：停 Accept → 通知在线会话 → 等待退出 → 超时强制断开。
+ */
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.closing.Store(true)
+	if s.baseStop != nil {
+		s.baseStop()
+	}
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
+
+	s.mu.Lock()
+	for conn := range s.conns {
+		// 单行注释：写通知必须带超时，否则不读数据的客户端会让 Shutdown 永久卡在 Fprintln。
+		_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		fmt.Fprintln(conn, "[系统] 服务端维护中，即将断开连接")
+		// 单行注释：把读超时提前到 300ms，让空闲会话的 ReadLine 尽快返回并走到停机分支。
+		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	}
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		for conn := range s.conns {
+			_ = conn.Close()
+		}
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (s *Server) track(conn net.Conn) {
+	s.mu.Lock()
+	s.conns[conn] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *Server) untrack(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+}
+
+/**
  * @description 处理单客户端生命周期。
- * @param {net.Conn} conn - 建立的 TCP 连接实例
  */
 func (s *Server) handleConn(conn net.Conn) {
-	// 单行注释：利用 defer 栈的特性，保证不论是正常退出还是发生运行时 panic 异常断开，都必定会从信号量池中抽走一个元素，归还并发额度。
-	defer func() { <-s.sem }()
-	// 单行注释：统一在此处关闭连接，确保认证失败等提前 return 的分支也不会泄漏 socket。
+	defer func() {
+		s.untrack(conn)
+		<-s.sem
+		s.wg.Done()
+	}()
 	defer conn.Close()
-	//给客户加上缓冲池，将同步阻塞切换为异步缓冲与非阻塞降级机制
+
 	ch := make(chat.Client, 256)
-	// 单行注释：writeDone 用于确认写协程已把缓冲中的消息全部刷入连接。提前 return 的分支必须等它退出后再让 defer conn.Close() 生效，
-	// 单行注释：否则 fmt.Fprintln 与 conn.Close() 形成竞态，客户端只能看到“对端关闭”而收不到提示语。
 	writeDone := make(chan struct{})
 	go func() {
 		clientWriter(conn, ch)
 		close(writeDone)
 	}()
-	// 单行注释：用定长配额（1024 字节）的行协议读取器接管整条连接，从源头上遏制因恶意构造大字节流导致的内存溢出 (OOM)。
-	reader := lineproto.NewReader(conn, 1024)
+
+	ctx, cancel := context.WithCancel(s.baseCtx)
+	defer cancel()
+
+	reader := lineproto.NewReader(conn, lineproto.MaxLineBytes)
 
 	// 单行注释：账号认证准入阶段——身份取自持久化的账号；断线或用户放弃则直接结束本次接待。
-	who, ok := s.authenticate(ch, reader)
+	identity, ok := s.authenticate(ctx, conn, ch, reader)
 	if !ok {
-		// 单行注释：认证未通过，关闭输出通道并等待写协程把最后的提示语刷出，defer 负责归还令牌与连接。
+		close(ch)
+		<-writeDone
+		return
+	}
+	if identity.Status != 0 {
+		send(ch, "系统提示: 该账号已被限制发言，请联系管理员")
 		close(ch)
 		<-writeDone
 		return
 	}
 
-	// 单行注释：同一账号同时只能在线一处，交由 Hub 的网名注册表原子裁决。
-	if !s.Hub.RegisterName(who) {
-		ch <- "系统提示: 该账号已在其他终端登录，请先退出"
-		// 单行注释：等待写协程把拒绝提示真正写入连接后再返回，确保第二个客户端能读到原因而非只看到断开。
+	now := time.Now()
+	name := identity.DisplayName()
+	if !s.Hub.Join(chat.Member{ID: identity.ID, Name: name, Out: ch}) {
+		send(ch, "系统提示: 该账号已在其他终端登录，请先退出")
 		close(ch)
 		<-writeDone
 		return
 	}
 
-	s.Hub.BroadcastSystem(who + " 加入了聊天室")
-	s.Hub.Enter(ch)
-	ch <- "           [系统] 加入成功，请发言"
+	sess := &session{
+		id:       identity.ID,
+		username: identity.Username,
+		name:     name,
+		out:      ch,
+		loginAt:  now,
+		status:   identity.Status,
+	}
 
-	// 单行注释：进入核心的聊天读取循环，截断与排空防御已由 lineproto 收敛。
-	for {
-		content, truncated, err := reader.ReadLine()
-		if err != nil {
-			break // 单行注释：捕获到真实的断开事件或网络异常，退出循环进入下线清理阶段。
+	// 单行注释：登录副作用全部容错——认证已成功，不应该因为一次统计写失败把用户踢下线。
+	if err := s.DB.TouchLogin(ctx, identity.ID, now); err != nil {
+		log.Printf("记录登录时间失败 (id=%d): %v", identity.ID, err)
+	}
+	if granted, err := s.Rank.LoginBonus(ctx, identity.ID, now); err == nil && granted {
+		s.Rank.AddScore(identity.ID, activity.ScorePerLogin)
+		if err := s.DB.MarkLoginBonus(ctx, identity.ID, now); err != nil {
+			log.Printf("记录首登加分失败 (id=%d): %v", identity.ID, err)
 		}
+	}
+	if sid, err := s.DB.OpenSession(ctx, identity.ID, clientIP(conn), now); err != nil {
+		log.Printf("记录会话失败 (id=%d): %v", identity.ID, err)
+	} else {
+		sess.dbSessionID = sid
+	}
+	_ = s.Presence.Touch(ctx, identity.ID)
+	s.Users.Prewarm(ctx, identity.ID)
+
+	s.Hub.BroadcastSystem(name + " 加入了聊天室")
+	s.Hub.Enter(ch)
+	send(ch, "           [系统] 加入成功，输入 /help 查看命令")
+
+	hbDone := make(chan struct{})
+	go sess.heartbeat(s.baseCtx, s, hbDone)
+
+	reason := mysql.CloseNetwork
+	defer func() {
+		close(hbDone)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cleanupCancel()
+
+		_ = s.Presence.Leave(cleanupCtx, sess.id)
+		s.Hub.Leave(ch)
+		s.Hub.BroadcastSystem(sess.name + " 离开了聊天室")
+
+		if sess.dbSessionID > 0 {
+			duration := uint32(time.Since(sess.loginAt).Seconds())
+			if err := s.DB.CloseSession(cleanupCtx, sess.dbSessionID, time.Now(), duration, reason); err != nil {
+				log.Printf("结算会话失败 (id=%d): %v", sess.id, err)
+			}
+		}
+		if online := sess.onlineSeconds.Load(); online > 0 {
+			if err := s.DB.AddCounters(cleanupCtx, sess.id, 0, uint64(online)); err != nil {
+				log.Printf("累加在线时长失败 (id=%d): %v", sess.id, err)
+			}
+			if err := s.DB.AddActivityOnlineSeconds(cleanupCtx, sess.id, now, uint32(online)); err != nil {
+				log.Printf("累加活跃度在线秒失败 (id=%d): %v", sess.id, err)
+			}
+		}
+		if err := s.DB.TouchSeen(cleanupCtx, sess.id, time.Now()); err != nil {
+			log.Printf("刷新最近活跃失败 (id=%d): %v", sess.id, err)
+		}
+	}()
+
+	// 单行注释：核心读取循环；读超时视为心跳窗口，刷新在线状态后继续，不主动断开。
+	for {
+		readWindow := s.SessionIdle
+		if s.closing.Load() {
+			// 单行注释：停机后任何重新进入的读取都只给 300ms，避免会话把停机拖满整个预算。
+			readWindow = 300 * time.Millisecond
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(readWindow))
+		line, truncated, err := reader.ReadLine()
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				// 单行注释：正常读超时只是一次心跳；停机期间的超时说明该退出了。
+				if s.closing.Load() {
+					reason = mysql.CloseShutdown
+					break
+				}
+				_ = s.Presence.Touch(ctx, sess.id)
+				continue
+			}
+			break
+		}
+		if s.closing.Load() {
+			reason = mysql.CloseShutdown
+			break
+		}
+		_ = s.Presence.Touch(ctx, sess.id)
 
 		if truncated {
-			// 单行注释：触发截断防御，强行向尾部追加系统警示，以此保障聊天室其余用户的视图知情权。
-			content += " [系统拦截: 发送内容超长，已执行静默截断]"
+			line += " [系统拦截: 发送内容超长，已执行静默截断]"
+		}
+		if line == "" {
+			continue
 		}
 
-		if len(content) > 0 {
-			s.Hub.Broadcast(ch, who, content)
+		if cmd, isCmd := chat.Parse(line); isCmd {
+			if s.handleCommand(ctx, sess, cmd) {
+				reason = mysql.CloseNormal
+				break
+			}
+			continue
+		}
+
+		// 单行注释：禁言/封禁状态以登录时读入内存的值为准，每次发言前比对，不依赖缓存。
+		if sess.status != 0 {
+			send(ch, "系统提示: 该账号已被限制发言，请联系管理员")
+			continue
+		}
+
+		content := chat.Unescape(line)
+		canScore := s.Rank.Enabled() && s.Rank.AllowMessage(ctx, sess.id, content)
+
+		// 单行注释：先入队、后广播——保证“用户看到的”一定已进入持久化通道。
+		ev := mqueue.Event{
+			MsgID:    idgen.New(),
+			UserID:   sess.id,
+			UserName: sess.name,
+			Content:  content,
+			Kind:     0,
+			TS:       time.Now().UnixMilli(),
+		}
+		if err := s.Queue.Enqueue(ctx, ev); err != nil {
+			if errors.Is(err, mqueue.ErrClosed) {
+				send(ch, "系统提示: 服务端维护中，请稍后重新连接")
+				reason = mysql.CloseShutdown
+				break
+			}
+			if ctx.Err() != nil {
+				reason = mysql.CloseShutdown
+				break
+			}
+			send(ch, "系统提示: 服务繁忙，请稍后重试")
+			continue
+		}
+
+		s.Hub.BroadcastMessage(chat.Message{
+			ID:      ev.MsgID,
+			Kind:    chat.KindChat,
+			Owner:   ch,
+			UserID:  sess.id,
+			Name:    sess.name,
+			Content: content,
+			At:      time.Now(),
+		})
+
+		if canScore {
+			delta := activity.ClampDaily(sess.dailyMessageScore, activity.ScorePerMessage)
+			if delta > 0 {
+				s.Rank.AddScore(sess.id, delta)
+				sess.dailyMessageScore += delta
+			}
 		}
 	}
-
-	s.Hub.Leave(ch)
-	s.Hub.BroadcastSystem(who + " 离开了聊天室")
-
-	// 单行注释：用户离线，释放网名注册表中的名额，将该名字重新释放入可用池。
-	s.Hub.UnregisterName(who)
-
-	// 单行注释：连接由函数入口处的 defer conn.Close() 统一回收，此处不再重复关闭。
 }
 
 /**
- * @description 从行协议读取器中读取一行。
- * @param {*lineproto.Reader} reader - 绑定单条连接的读取器
- * @return {string} 清洗后的文本内容
- * @return {bool} false 表示连接已断开（EOF 或网络异常）
+ * @description 向会话输出通道非阻塞投递一行文本。
  */
-func readInputLine(reader *lineproto.Reader) (string, bool) {
-	line, _, err := reader.ReadLine()
-	if err != nil {
-		return "", false
+func send(ch chat.Client, text string) {
+	select {
+	case ch <- text:
+	default:
+		log.Printf("警告: 会话输出缓冲已满，丢弃一条提示")
 	}
-	return line, true
 }
 
 /**
- * @description 登录/注册交互循环，返回通过认证的用户名。
- * @param {chan<- string} out - 面向该客户端的输出通道，用于逐步下发交互提示
- * @param {*lineproto.Reader} reader - 该连接对应的读取器
- * @return {string} 认证通过的用户名
- * @return {bool} false 表示连接中断或用户放弃交互
- * @details
- * 原因：认证失败应允许原地重试而非强制重连，因此需要一个阻塞式的交互循环。
- * 实现：菜单分流为登录与注册两条支路；格式校验先于数据库访问完成，避免为非法输入白建连接、空耗 bcrypt 算力。
+ * @description 登录/注册交互循环，返回通过认证的身份。
+ * @details 认证失败允许原地重试；格式校验先于数据库访问完成，避免为非法输入空耗 bcrypt 算力。
  */
-func (s *Server) authenticate(out chan<- string, reader *lineproto.Reader) (string, bool) {
+func (s *Server) authenticate(ctx context.Context, conn net.Conn, out chan<- string, reader *lineproto.Reader) (*account.Identity, bool) {
 	for {
 		out <- "请选择操作: [1] 登录  [2] 注册"
-		choice, ok := readInputLine(reader)
+		choice, ok := s.readInputLine(conn, reader)
 		if !ok {
-			return "", false
+			return nil, false
 		}
 
 		switch choice {
 		case "1":
-			username, password, ok := readCredentials(out, reader)
+			username, password, ok := s.readCredentials(conn, out, reader)
 			if !ok {
-				return "", false
+				return nil, false
 			}
-			if err := s.Account.Login(username, password); err != nil {
+			identity, err := s.Account.Login(ctx, username, password)
+			if err != nil {
 				if errors.Is(err, account.ErrBadCredentials) {
 					// 单行注释：账号不存在与密码错误共用同一句提示，避免攻击者据此枚举有效用户名。
 					out <- "系统提示: 用户名或密码错误"
@@ -182,14 +394,15 @@ func (s *Server) authenticate(out chan<- string, reader *lineproto.Reader) (stri
 				}
 				continue
 			}
-			return username, true
+			return identity, true
 
 		case "2":
-			username, password, ok := readCredentials(out, reader)
+			username, password, ok := s.readCredentials(conn, out, reader)
 			if !ok {
-				return "", false
+				return nil, false
 			}
-			if err := s.Account.Register(username, password); err != nil {
+			identity, err := s.Account.Register(ctx, username, password)
+			if err != nil {
 				if errors.Is(err, account.ErrUsernameTaken) {
 					out <- "系统提示: 该用户名已被注册，请更换或改用登录"
 				} else {
@@ -198,7 +411,7 @@ func (s *Server) authenticate(out chan<- string, reader *lineproto.Reader) (stri
 				}
 				continue
 			}
-			return username, true
+			return identity, true
 
 		default:
 			out <- "系统提示: 无效的选项，请输入 1 或 2"
@@ -207,18 +420,25 @@ func (s *Server) authenticate(out chan<- string, reader *lineproto.Reader) (stri
 }
 
 /**
+ * @description 认证阶段的读行，每次读都续上超时，避免未登录连接长期占用准入名额。
+ */
+func (s *Server) readInputLine(conn net.Conn, reader *lineproto.Reader) (string, bool) {
+	_ = conn.SetReadDeadline(time.Now().Add(s.SessionIdle))
+	line, _, err := reader.ReadLine()
+	if err != nil {
+		return "", false
+	}
+	return line, true
+}
+
+/**
  * @description 采集并校验一组用户名与密码输入。
- * @param {chan<- string} out - 面向该客户端的输出通道
- * @param {*lineproto.Reader} reader - 该连接对应的读取器
- * @return {string} 合法的用户名
- * @return {string} 合法的明文密码
- * @return {bool} false 表示连接中断
  * @details 任一字段不合法即回到用户名重新采集，保证用户无需重连即可修正输入。
  */
-func readCredentials(out chan<- string, reader *lineproto.Reader) (string, string, bool) {
+func (s *Server) readCredentials(conn net.Conn, out chan<- string, reader *lineproto.Reader) (string, string, bool) {
 	for {
 		out <- "请输入用户名 (3-32 位字母、数字或下划线):"
-		username, ok := readInputLine(reader)
+		username, ok := s.readInputLine(conn, reader)
 		if !ok {
 			return "", "", false
 		}
@@ -227,9 +447,8 @@ func readCredentials(out chan<- string, reader *lineproto.Reader) (string, strin
 			continue
 		}
 
-		// 单行注释：密码同样以行读取。当前方案接受明文传输，故不做终端回显遮蔽。
 		out <- "请输入密码 (6-72 位):"
-		password, ok := readInputLine(reader)
+		password, ok := s.readInputLine(conn, reader)
 		if !ok {
 			return "", "", false
 		}

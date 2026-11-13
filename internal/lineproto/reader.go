@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// MaxLineBytes 是行协议单行上限，客户端与服务端共用，避免一端截断另一端不知情。
+const MaxLineBytes = 1024
+
 /**
  * @description 行协议读取器，包装 bufio.Reader。
  * @details

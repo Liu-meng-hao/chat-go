@@ -1,4 +1,4 @@
-﻿# /**
+﻿﻿﻿﻿﻿﻿# /**
 #  * @description 服务端镜像多阶段构建脚手架
 #  * @reason 剥离完整的Go编译工具链以最大程度缩减生产镜像体积，避免源码泄漏。
 #  * @implementation 采用双阶段构建，前置阶段依赖golang镜像完成编译，后置提取静态二进制文件至alpine基础镜像。
@@ -14,7 +14,11 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o app-server ./cmd/server
 
 FROM alpine:latest
+# 单行注释：日榜按 Asia/Shanghai 切天，Alpine 默认不带时区库，缺了 tzdata 会静默退回 UTC。
+RUN apk add --no-cache tzdata
 WORKDIR /app
 COPY --from=builder /build/app-server /app/
+# 单行注释：spool 落盘目录，配合 compose 的命名卷使用。
+RUN mkdir -p /app/data/spool
 
 CMD ["./app-server"]

@@ -27,8 +27,11 @@ func recv(t *testing.T, c Client) string {
  * entering 与 messages 是两条独立通道，select 命中顺序不确定；用系统广播作为屏障反复探测，
  * 直到客户端实际收到消息，证明其已进入广播集合。
  */
-func mustEnter(t *testing.T, h *Hub, c Client) {
+func mustEnter(t *testing.T, h *Hub, id uint64, name string, c Client) {
 	t.Helper()
+	if !h.Join(Member{ID: id, Name: name, Out: c}) {
+		t.Fatalf("注册用户 %d 失败", id)
+	}
 	h.Enter(c)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -60,9 +63,8 @@ func TestBroadcastRendersPerViewer(t *testing.T) {
 	go h.Run()
 
 	sender, other := make(Client, 16), make(Client, 16)
-	mustEnter(t, h, sender)
-	mustEnter(t, h, other)
-	// 单行注释：mustEnter 阶段的屏障消息会被双方通道各收到一份，断言前必须排空。
+	mustEnter(t, h, 1, "alice", sender)
+	mustEnter(t, h, 2, "bob", other)
 	drain(sender)
 	drain(other)
 
@@ -81,17 +83,36 @@ func TestBroadcastRendersPerViewer(t *testing.T) {
 	}
 }
 
-func TestNameRegistry(t *testing.T) {
+func TestRawMessageIsNotAligned(t *testing.T) {
 	h := NewHub()
-	if !h.RegisterName("alice") {
+	go h.Run()
+
+	c := make(Client, 16)
+	mustEnter(t, h, 1, "alice", c)
+	drain(c)
+
+	h.BroadcastRaw("=========== 榜单 ===========\n 1. alice 3 分")
+	want := "=========== 榜单 ===========\n 1. alice 3 分"
+	if got := recv(t, c); got != want {
+		t.Errorf("原样消息不应被排版修改，实际: %q", got)
+	}
+}
+
+func TestJoinRegistry(t *testing.T) {
+	h := NewHub()
+	ch := make(Client, 4)
+	if !h.Join(Member{ID: 1, Name: "alice", Out: ch}) {
 		t.Fatal("首次注册应成功")
 	}
-	if h.RegisterName("alice") {
-		t.Fatal("重复注册应被拒绝")
+	if h.Join(Member{ID: 1, Name: "alice2", Out: make(Client, 4)}) {
+		t.Fatal("同一 userID 二次注册应被拒绝")
 	}
-	h.UnregisterName("alice")
-	if !h.RegisterName("alice") {
-		t.Fatal("注销后应可再次注册")
+	if !h.Join(Member{ID: 2, Name: "alice", Out: make(Client, 4)}) {
+		t.Fatal("不同 userID 允许同名展示")
+	}
+	h.SetName(1, "alice-new")
+	if got := h.NameOf(1); got != "alice-new" {
+		t.Errorf("改昵称后注册表应为新名，实际: %q", got)
 	}
 }
 
@@ -102,17 +123,19 @@ func TestConcurrentEnterLeaveBroadcast(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
-		go func() {
+		go func(id uint64) {
 			defer wg.Done()
 			c := make(Client, 256)
+			if !h.Join(Member{ID: id, Name: "user", Out: c}) {
+				return
+			}
 			h.Enter(c)
 			h.Broadcast(c, "user", "msg")
 			h.BroadcastSystem("system")
 			h.Leave(c)
-			// 单行注释：排空直到 Hub 关闭通道，验证关闭路径不丢 panic。
 			for range c {
 			}
-		}()
+		}(uint64(i + 1))
 	}
 
 	done := make(chan struct{})

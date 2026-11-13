@@ -2,13 +2,13 @@
 package account
 
 import (
-	"database/sql"
+	"context"
 	"errors"
 	"regexp"
 
-	// 单行注释：以具名方式导入，用于断言驱动返回的 *MySQLError 并识别唯一键冲突（错误码 1062）。
-	driver "github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/bcrypt"
+
+	"walk-go/internal/store/mysql"
 )
 
 /**
@@ -30,7 +30,6 @@ const (
 
 /**
  * @description 认证层的统一错误出口。
- * @details 上层只需用 errors.Is 判定类型即可，无需感知驱动错误码等底层细节。
  */
 var (
 	ErrUsernameTaken  = errors.New("username already taken")
@@ -38,21 +37,36 @@ var (
 )
 
 /**
- * @description 账号服务，持有数据库句柄。
- * @details 初版直接依赖具体连接池；当出现第二种存储实现或单测替身需求时，再将依赖反转为接口。
+ * @description 认证通过后的身份快照。
  */
-type Service struct {
-	db *sql.DB
+type Identity struct {
+	ID       uint64
+	Username string
+	Nickname string
+	Status   uint8
 }
 
-func NewService(db *sql.DB) *Service {
-	return &Service{db: db}
+// DisplayName 返回展示名。
+func (i *Identity) DisplayName() string {
+	if i.Nickname != "" {
+		return i.Nickname
+	}
+	return i.Username
+}
+
+/**
+ * @description 账号服务，依赖存储门面而非具体连接池。
+ */
+type Service struct {
+	store *mysql.Store
+}
+
+func NewService(store *mysql.Store) *Service {
+	return &Service{store: store}
 }
 
 /**
  * @description 校验用户名格式。
- * @param {string} username - 用户输入的用户名
- * @return {bool} 是否合法
  */
 func ValidUsername(username string) bool {
 	return usernamePattern.MatchString(username)
@@ -60,8 +74,6 @@ func ValidUsername(username string) bool {
 
 /**
  * @description 校验密码长度。
- * @param {string} password - 用户输入的密码
- * @return {bool} 是否合法
  * @details 上限按字节计算，因为 bcrypt 截断的是字节而非字符。
  */
 func ValidPassword(password string) bool {
@@ -69,54 +81,43 @@ func ValidPassword(password string) bool {
 }
 
 /**
- * @description 注册新账号，将 bcrypt 哈希写入 users 表。
- * @param {string} username - 用户输入的用户名
- * @param {string} password - 明文密码，函数内部立即哈希，绝不落库明文
- * @return {error} 成功为 nil；用户名重复返回 ErrUsernameTaken
- * @details
- * 原因：并发注册同一用户名时必须由数据库给出原子裁决，应用层的“先查再插”存在竞态窗口。
- * 实现：直接 INSERT，由 uk_username 唯一索引兜底；捕获 1062 错误码后翻译为业务错误。
+ * @description 注册新账号并返回身份快照。
+ * @details 用户名重复由 uk_username 唯一索引原子裁决，存储层错误翻译为 ErrUsernameTaken。
  */
-func (s *Service) Register(username, password string) error {
+func (s *Service) Register(ctx context.Context, username, password string) (*Identity, error) {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	// 单行注释：占位符传参，杜绝字符串拼接导致的 SQL 注入。
-	_, err = s.db.Exec("INSERT INTO users (username, password_hash) VALUES (?, ?)", username, string(hash))
+	id, err := s.store.CreateUser(ctx, username, string(hash), username)
 	if err != nil {
-		var mysqlErr *driver.MySQLError
-		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
-			return ErrUsernameTaken
+		if errors.Is(err, mysql.ErrDuplicate) {
+			return nil, ErrUsernameTaken
 		}
-		return err
+		return nil, err
 	}
-	return nil
+	return &Identity{ID: id, Username: username, Nickname: username}, nil
 }
 
 /**
- * @description 校验账号密码是否匹配。
- * @param {string} username - 用户输入的用户名
- * @param {string} password - 用户输入的明文密码
- * @return {error} 成功为 nil；账号不存在或密码错误统一返回 ErrBadCredentials
- * @details
- * 原因：若把“用户名不存在”和“密码错误”区分开反馈，攻击者可据此枚举出有效用户名。
- * 实现：两种情况统一归为 ErrBadCredentials，由上层输出同一句模糊提示。
+ * @description 校验账号密码并返回身份快照。
+ * @details 登录路径保持直查 MySQL，不读缓存：安全边界清晰，也避免改密码后的旧哈希问题。
  */
-func (s *Service) Login(username, password string) error {
-	var hash string
-	err := s.db.QueryRow("SELECT password_hash FROM users WHERE username = ?", username).Scan(&hash)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrBadCredentials
-	}
+func (s *Service) Login(ctx context.Context, username, password string) (*Identity, error) {
+	u, hash, err := s.store.UserByUsername(ctx, username)
 	if err != nil {
-		return err
+		if errors.Is(err, mysql.ErrNotFound) {
+			return nil, ErrBadCredentials
+		}
+		return nil, err
 	}
-
-	// 单行注释：bcrypt 自带盐值比对，哈希串中已内含代价因子与随机盐，无需额外存储。
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
-		return ErrBadCredentials
+		return nil, ErrBadCredentials
 	}
-	return nil
+	return &Identity{
+		ID:       u.ID,
+		Username: u.Username,
+		Nickname: u.Nickname,
+		Status:   u.Status,
+	}, nil
 }

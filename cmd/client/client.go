@@ -29,6 +29,7 @@ func main() {
 	defer conn.Close()
 
 	fmt.Println("已连接，等待响应...")
+	fmt.Println("[本地提示] 登录后输入 /help 查看可用命令，/quit 退出")
 
 	// 单行注释：在此处注入系统信号劫持器，为整个客户端的生命周期提供安全退出保障。
 	setupSignalHandler(conn)
@@ -95,8 +96,8 @@ func readFromServer(conn net.Conn) {
  * 实现：将输入引擎替换为 bufio.Reader。利用 ReadLine() 的 isPrefix 特性捕捉越界报文，在本地内存截取安全长度，并通过局部死循环排空残余字节，将安全风险在发网前化解。
  */
 func writeToServer(conn net.Conn) {
-	// 单行注释：实例化行协议读取器，接管 os.Stdin 的标准输入流，提供 4KB 的安全缓冲大小，防止一次性读入超大报文。
-	reader := lineproto.NewReader(os.Stdin, 4096)
+	// 单行注释：实例化行协议读取器，接管 os.Stdin 的标准输入流，上限与服务端共用同一常量。
+	reader := lineproto.NewReader(os.Stdin, lineproto.MaxLineBytes)
 
 	for {
 		// 单行注释：读取终端当前行输入；超长输入已在内部截断并排空残余字节，truncated 标志用于本地警示。
