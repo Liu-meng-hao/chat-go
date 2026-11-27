@@ -1,4 +1,4 @@
-﻿# /**
+# /**
 #  * @description 客户端镜像多阶段构建脚手架
 #  * @reason 为客户端程序提供隔离的运行时环境，同时控制分发体积。
 #  * @implementation 针对 client 目录进行指定编译，利用 GOOS=linux 自动过滤 Windows 特有的 init 文件。
